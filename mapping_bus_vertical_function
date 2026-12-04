@@ -1,0 +1,72 @@
+import re
+import pandas as pd
+from pyspark.sql import functions as F
+
+# ---------- Settings: change these to match your environment ----------
+SOURCE_FILE      = "/Volumes/<catalog>/<schema>/<volume>/input/APR_OCT_2026.xlsx"
+OUTPUT_FILE      = "/Volumes/<catalog>/<schema>/<volume>/output/mapped_bus_verticals_APR_OCT26.xlsx"
+MASTER_TABLE     = "udaaaapi_gold.tb_dctran"
+KEY_COL          = "HPA_NO"
+BUS_VERTICAL_COL = "BUS_VERTICAL"   # replace with the actual bus vertical column name in tb_dctran
+
+MONTHS = ["APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT"]
+SHEET_NAMES = [f"{m}'26" for m in MONTHS]   # APR'26 ... OCT'26
+
+
+def sheet_to_df_name(sheet_name: str) -> str:
+    """Turn a sheet name into a valid Python/DataFrame name: APR'26 -> APR_26."""
+    return re.sub(r"[^0-9A-Za-z_]", "_", sheet_name)
+
+
+def map_bus_verticals(source_file, sheet_names, master_table, output_file):
+    # 1. Read all requested sheets in one pass (kept as text so HPA_NO is not mangled)
+    excel_sheets = pd.read_excel(
+        source_file, sheet_name=sheet_names, dtype=str, engine="openpyxl"
+    )
+
+    # 2. Prepare the master lookup: one row per HPA_NO
+    master = (
+        spark.table(master_table)
+        .select(
+            F.trim(F.col(KEY_COL).cast("string")).alias(KEY_COL),
+            F.col(BUS_VERTICAL_COL).cast("string").alias(BUS_VERTICAL_COL),
+        )
+        .dropDuplicates([KEY_COL])
+    )
+
+    dfs = {}
+    for sheet in sheet_names:
+        df_name = sheet_to_df_name(sheet)
+
+        # 3. Clean the pandas frame and convert NaN to None for Spark
+        pdf = excel_sheets[sheet]
+        pdf.columns = [c.strip() for c in pdf.columns]
+        pdf[KEY_COL] = pdf[KEY_COL].str.strip()
+        pdf = pdf.astype(object).where(pd.notnull(pdf), None)
+
+        sdf = spark.createDataFrame(pdf)
+
+        # 4. Avoid a duplicate column if the sheet already has a bus vertical column
+        if BUS_VERTICAL_COL in sdf.columns:
+            sdf = sdf.drop(BUS_VERTICAL_COL)
+
+        # 5. Left join on HPA_NO so no sheet rows are lost
+        mapped = sdf.join(master, on=KEY_COL, how="left")
+
+        dfs[df_name] = mapped
+        globals()[df_name] = mapped   # also available as a variable, e.g. APR_26
+
+        unmatched = mapped.filter(F.col(BUS_VERTICAL_COL).isNull()).count()
+        print(f"{sheet} -> {df_name}: {mapped.count()} rows, {unmatched} without a bus vertical")
+
+    # 6. Write one workbook; each sheet is named after its DataFrame
+    with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
+        for df_name, sdf in dfs.items():
+            sdf.toPandas().to_excel(writer, sheet_name=df_name, index=False)
+
+    print(f"Saved {len(dfs)} sheets to {output_file}")
+    return dfs
+
+
+# ---------- Run ----------
+dfs = map_bus_verticals(SOURCE_FILE, SHEET_NAMES, MASTER_TABLE, OUTPUT_FILE)
